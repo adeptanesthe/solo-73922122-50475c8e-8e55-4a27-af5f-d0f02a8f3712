@@ -13,6 +13,8 @@ bp = Blueprint("main", __name__)
 _KIND_LABEL = {
     "subscribe": "申购", "redeem": "赎回", "writeoff": "核销",
     "recovery": "回款", "claim": "领款", "reject": "拒单",
+    "liquidation_register": "清算登记", "liquidation_repayment": "清算还本",
+    "liquidation": "清算成交",
 }
 
 
@@ -43,6 +45,7 @@ def index():
         accounts=services.account_rows(db),
         loans=services.loan_rows(db),
         recoveries=services.recovery_rows(db),
+        liquidations=services.liquidation_rows(db),
         ledger=services.ledger_rows(db),
     )
 
@@ -124,12 +127,90 @@ def claim_all():
     )
 
 
+def _form_quotes() -> list[dict]:
+    """从表单读取至多 12 组 quote_no / items / price（全空的行忽略）。"""
+    raw = []
+    for i in range(1, 13):
+        quote_no = request.form.get(f"quote_no_{i}", "").strip()
+        items = request.form.get(f"items_{i}", "").strip()
+        price = request.form.get(f"price_{i}", "").strip()
+        if not quote_no and not items and not price:
+            continue
+        raw.append({"quote_no": quote_no, "items": items, "price": price})
+    return raw
+
+
+@bp.route("/liquidations/register", methods=["POST"])
+def liquidation_register():
+    return _handle(
+        lambda db: services.register_liquidation(
+            db, request.form.get("loan_no", ""), request.form.get("principal", ""),
+            request.form.get("collateral", ""),
+        ),
+        f"liquidation-register:{request.form.get('loan_no', '')}", "#liquidations",
+    )
+
+
+@bp.route("/liquidations/repayments", methods=["POST"])
+def liquidation_repayments():
+    return _handle(
+        lambda db: services.add_liquidation_repayment(
+            db, request.form.get("loan_no", ""), request.form.get("serial_no", ""),
+            request.form.get("amount", ""),
+        )[1],
+        f"liquidation-repayment:{request.form.get('loan_no', '')}/"
+        f"{request.form.get('serial_no', '')}", "#liquidations",
+    )
+
+
+@bp.route("/liquidations/execute", methods=["POST"])
+def liquidation_execute():
+    db = get_db()
+    loan_no = request.form.get("loan_no", "").strip()
+    ref = f"liquidation:{loan_no}"
+    try:
+        result = services.liquidate(db, loan_no, _form_quotes())
+    except services.ServiceError as exc:
+        # 重送已办清算：只回首次结果，不重复入账、不记拒单
+        first = services.settlement_result(db, loan_no) if "已办结" in str(exc) else None
+        if first is not None:
+            flash(
+                "该清算此前已办结，重送只回首次结果（未重复入账）："
+                f"中标 {'/'.join(first['picked']) or '无'}，卖款 {first['sell_price']}，"
+                f"收回本金 {first['recovered']}，退还 {first['refund']}，"
+                f"核销 {first['writeoff']}，执行于 {first['executed_at']}",
+                "info",
+            )
+            return redirect(url_for("main.index") + "#liquidations")
+        services.log_rejection(db, ref, str(exc))
+        flash(f"已拒单并留账：{exc}", "err")
+        return redirect(url_for("main.index") + "#liquidations")
+    parts = [
+        f"中标 {'/'.join(result['picked']) or '无（还本已结清）'}",
+        f"卖款 {result['sell_price']}",
+        f"收回本金 {result['recovered']}",
+        f"退还借款人 {result['refund']}",
+    ]
+    if result["writeoff"]:
+        parts.append(f"按原规则核销缺口 {result['writeoff']}")
+    if result["unsold"]:
+        if result["status"] == "settled":
+            parts.append(f"退回未售抵押品 {', '.join(result['unsold'])}")
+        else:
+            parts.append(f"未售抵押品 {', '.join(result['unsold'])} 留待追偿")
+    parts.append(f"清算后 NAV {result['nav_after']}")
+    flash(f"清算入账（成交/退还/核销同一笔）：贷款 {loan_no}；" + "；".join(parts), "ok")
+    return redirect(url_for("main.index") + "#liquidations")
+
+
 @bp.route("/admin/reset", methods=["POST"])
 def admin_reset():
     db = get_db()
     with services.write_lock:
         db.execute("BEGIN IMMEDIATE")
-        for table in ("claims", "recoveries", "loss_allocations", "loans",
+        for table in ("liquidation_quotes", "liquidation_repayments",
+                      "liquidation_collateral", "liquidations",
+                      "claims", "recoveries", "loss_allocations", "loans",
                       "share_ledger", "ledger", "accounts"):
             db.execute(f"DELETE FROM {table}")
         db.execute(

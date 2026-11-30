@@ -122,6 +122,104 @@ code { background:#f1f3f5; padding:1px 5px; border-radius:4px; }
       <label>核销正整数金额<input name="amount" required inputmode="numeric"></label>
       <button type="submit">登记核销</button>
     </form>
+    <p class="muted">已登记清算的贷款只能在清算页办理清算时核销，不能在此单独核销。</p>
+  </section>
+
+  <section class="block" id="liquidations">
+    <h2>抵押品离线清算</h2>
+    <p class="muted" style="margin-top:0">
+      登记尚未核销的贷款号、已计入池净资产的未偿本金、抵押品编号（正整数、逗号分隔）。
+      选价期可凭流水号登记还本（同号同额只记一次，异额/超额退回）；成交以入账时的余欠定方案：
+      先让收回本金最多（以余欠为限），再让卖出件数最少；整包成交，同一件只能卖一次。
+      多收卖款退还借款人，结清则退回未售抵押品，有缺口按原核销规则核销差额并留抵押品待追偿。
+      成交、退还、核销同一事务入账；清算失败时选价期已入账还本照留，其他账面照旧。
+    </p>
+    <form class="inline" method="post" action="{{ url_for('main.liquidation_register') }}">
+      <label>贷款号（未核销）<input name="loan_no" required placeholder="如 L-3001"></label>
+      <label>未偿本金（正整数）<input name="principal" required inputmode="numeric"></label>
+      <label>抵押品编号（逗号分隔）<input name="collateral" required placeholder="如 C-1,C-2,C-3" style="min-width:220px"></label>
+      <button type="submit">登记清算</button>
+    </form>
+
+    {% for lq in liquidations %}
+      <div class="loan">
+        <h3>贷款 {{ lq.loan_no }} ｜未偿本金 {{ lq.principal }} ｜选价期已还本 {{ lq.repaid }}
+          ｜余欠 {{ lq.due }} ｜
+          {% if lq.status == 'pending' %}<span class="pill info">待清算</span>
+          {% elif lq.status == 'settled' %}<span class="pill ok">已结清</span>
+          {% else %}<span class="pill err">有缺口</span>{% endif %}
+        </h3>
+        <p class="muted" style="margin:4px 0">抵押品（{{ lq.collateral|length }} 件）：
+          {% for c in lq.collateral %}<code>{{ c }}</code> {% endfor %}</p>
+
+        {% if lq.repayments %}
+          <table style="margin:6px 0">
+            <thead><tr><th>选价期还本流水</th><th class="num">金额</th><th>入账时间</th></tr></thead>
+            <tbody>
+            {% for r in lq.repayments %}
+              <tr><td>{{ r.serial_no }}</td><td class="num">{{ r.amount }}</td><td>{{ r.created_at }}</td></tr>
+            {% endfor %}
+            </tbody>
+          </table>
+        {% endif %}
+
+        {% if lq.can_quote %}
+          <form class="inline" method="post" action="{{ url_for('main.liquidation_repayments') }}" style="margin:8px 0">
+            <input type="hidden" name="loan_no" value="{{ lq.loan_no }}">
+            <label>还本流水号<input name="serial_no" required placeholder="如 P-001"></label>
+            <label>还本正整数金额<input name="amount" required inputmode="numeric"></label>
+            <button class="ghost" type="submit">登记还本</button>
+          </form>
+
+          <form method="post" action="{{ url_for('main.liquidation_execute') }}">
+            <input type="hidden" name="loan_no" value="{{ lq.loan_no }}">
+            <table>
+              <thead><tr><th>#</th><th>报价号</th><th>所含抵押品（逗号分隔）</th>
+                <th class="num">整包价格（正整数）</th></tr></thead>
+              <tbody>
+              {% for i in range(1, 13) %}
+                <tr>
+                  <td>{{ i }}</td>
+                  <td><input name="quote_no_{{ i }}" placeholder="Q-{{ i }}" style="min-width:90px"></td>
+                  <td><input name="items_{{ i }}" placeholder="C-1,C-2" style="min-width:200px"></td>
+                  <td class="num"><input name="price_{{ i }}" inputmode="numeric" placeholder="正整数" style="min-width:100px"></td>
+                </tr>
+              {% endfor %}
+              </tbody>
+            </table>
+            <div style="margin-top:8px"><button type="submit">办理清算（成交/退还/核销一并入账）</button></div>
+          </form>
+        {% endif %}
+
+        {% if lq.status != 'pending' %}
+          <table style="margin-top:8px">
+            <thead><tr><th>中标报价</th><th class="num">卖款合计</th><th class="num">收回本金</th>
+              <th class="num">退还借款人</th><th class="num">核销缺口</th><th class="num">卖出件数</th>
+              <th>未售抵押品</th><th>执行时间</th></tr></thead>
+            <tbody>
+              <tr>
+                <td>{% for q in lq.quotes if q.won %}<code>{{ q.quote_no }}</code> {% else %}<span class="muted">无</span>{% endfor %}</td>
+                <td class="num">{{ lq.sale_total }}</td>
+                <td class="num"><strong>{{ lq.recovered_principal }}</strong></td>
+                <td class="num">{{ lq.refund_amount }}</td>
+                <td class="num">{{ lq.writeoff_amount }}</td>
+                <td class="num">{{ lq.items_sold }}</td>
+                <td>{% if lq.unsold %}{{ lq.unsold|join('、') }}<span class="muted">（{{ '已退回借款人' if lq.status == 'settled' else '留待追偿' }}）</span>{% else %}<span class="muted">无</span>{% endif %}</td>
+                <td>{{ lq.executed_at }}</td>
+              </tr>
+            </tbody>
+          </table>
+        {% endif %}
+
+        {% if lq.quotes %}
+          <p class="muted" style="margin:8px 0 0">留档报价：
+            {% for q in lq.quotes %}<code>{{ q.quote_no }}</code> [{{ q['items']|join('、') }}] {{ q.price }}{% if q.won %} ★中标{% endif %}；{% endfor %}
+          </p>
+        {% endif %}
+      </div>
+    {% else %}
+      <p class="muted">暂无清算登记</p>
+    {% endfor %}
   </section>
 
   <section class="block" id="loans">

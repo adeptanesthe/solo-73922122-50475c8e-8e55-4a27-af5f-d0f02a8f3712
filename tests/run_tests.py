@@ -235,6 +235,279 @@ def main() -> int:
             check("空池净值 1", services.nav_per_share(services.get_state(db3)),
                   Fraction(1))
 
+        print("== 12. 抵押品离线清算：登记与选价期还本 ==")
+        app4, path4 = fresh_app()
+        with app4.app_context():
+            db4 = get_db()
+            for table in ("liquidation_quotes", "liquidation_repayments",
+                          "liquidation_collateral", "liquidations"):
+                db4.execute(f"DELETE FROM {table}")
+            db4.commit()
+            # 样例 NAV=150；重新登记 L-3001（本金 60 / C-1,C-2,C-3）以便独立核对
+            services.register_liquidation(db4, "L-3001", 60, "C-1,C-2,C-3")
+            liq = next(x for x in services.liquidation_rows(db4) if x["loan_no"] == "L-3001")
+            check("样例清算登记：本金 60、3 件抵押品、待清算",
+                  (liq["principal"], len(liq["collateral"]), liq["status"]),
+                  (60, 3, "pending"))
+            check("登记不动 NAV", services.get_state(db4)["nav"], 150)
+            expect_error("重复登记被拒",
+                         lambda: services.register_liquidation(db4, "L-3001", 10, "Z-1"),
+                         "已登记")
+            expect_error("已核销贷款不能登记清算",
+                         lambda: services.register_liquidation(db4, "L-1001", 10, "Z-2"),
+                         "已核销")
+            expect_error("抵押品跨贷款重复登记被拒",
+                         lambda: services.register_liquidation(db4, "L-5001", 10, "C-1"),
+                         "已登记在贷款")
+            expect_error("非正整数本金被拒",
+                         lambda: services.register_liquidation(db4, "L-5002", 0, "Z-3"),
+                         "正整数")
+            expect_error("待清算贷款不能单独核销",
+                         lambda: services.writeoff(db4, "L-3001", 10),
+                         "只能在办清算时核销")
+
+            # 非清算贷款不能走清算还本；清算贷款常规回款被引导到清算页
+            expect_error("未登记清算不能还本",
+                         lambda: services.add_liquidation_repayment(db4, "L-1002", "P0", 1),
+                         "未登记清算")
+            expect_error("清算贷款常规回款被拒",
+                         lambda: services.add_recovery(db4, "L-3001", "RX", 1),
+                         "清算页")
+
+            nav_before = services.get_state(db4)["nav"]
+            ok, msg = services.add_liquidation_repayment(db4, "L-3001", "P-001", 10)
+            check("选价期还本入账", ok, True)
+            check("还本不改 NAV（本金原已计入净资产）",
+                  services.get_state(db4)["nav"], nav_before)
+            check("余欠 = 60-10 = 50",
+                  next(x for x in services.liquidation_rows(db4)
+                       if x["loan_no"] == "L-3001")["due"], 50)
+            ok2, msg2 = services.add_liquidation_repayment(db4, "L-3001", "P-001", 10)
+            check("同号同额只记一次", (ok2, "只入一次" in msg2), (False, True))
+            cnt = db4.execute(
+                "SELECT COUNT(*) AS c FROM liquidation_repayments WHERE loan_no='L-3001'"
+            ).fetchone()["c"]
+            check("还本流水仍为 1 条", cnt, 1)
+            expect_error("同号异额退回",
+                         lambda: services.add_liquidation_repayment(db4, "L-3001", "P-001", 11),
+                         "内容变更")
+            expect_error("累计超余额退回",
+                         lambda: services.add_liquidation_repayment(db4, "L-3001", "P-002", 51),
+                         "超过登记未偿本金")
+            ok3, _ = services.add_liquidation_repayment(db4, "L-3001", "P-002", 50)
+            check("恰好补齐余欠可入账", ok3, True)
+            check("还本结清后余欠 0",
+                  next(x for x in services.liquidation_rows(db4)
+                       if x["loan_no"] == "L-3001")["due"], 0)
+            expect_error("结清后不能再还本",
+                         lambda: services.add_liquidation_repayment(db4, "L-3001", "P-003", 1),
+                         "全部还清")
+
+            print("== 13. 还本先于成交：全部抵押品退回，不成交 ==")
+            before_nav = services.get_state(db4)["nav"]
+            r = services.liquidate(db4, "L-3001", [])
+            check("余欠为 0 时清算结清", r["status"], "settled")
+            check("无卖款/退还/核销",
+                  (r["sell_price"], r["refund"], r["writeoff"]), (0, 0, 0))
+            check("未售抵押品全部退回",
+                  sorted(r["unsold"]), ["C-1", "C-2", "C-3"])
+            check("NAV 不变", services.get_state(db4)["nav"], before_nav)
+
+        print("== 14. 报价重叠：先最大化收回本金，再最小化件数 ==")
+        app5, path5 = fresh_app()
+        # 场景 A：同件多次报价互斥；先最大化收回本金，再最小化件数
+        # （独立库，避免影响场景 B 的 HTTP/重启核对）
+        with app5.app_context():
+            db5 = get_db()
+            for table in ("liquidation_quotes", "liquidation_repayments",
+                          "liquidation_collateral", "liquidations"):
+                db5.execute(f"DELETE FROM {table}")
+            db5.commit()
+            services.register_liquidation(db5, "L-6501", 100, "A-1,A-2")
+            r = services.liquidate(db5, "L-6501", [
+                {"quote_no": "S1", "items": "A-1", "price": 45},
+                {"quote_no": "S2", "items": "A-2", "price": 30},
+                {"quote_no": "S3", "items": "A-2", "price": 15},
+            ])
+            # 同件允许多次报价，但同一件只能卖一次：S2 与 S3 都含 A-2 不能同选；
+            # 最大卖款为 S1+S2=75（件数 2），收回本金 75，缺口 25。
+            check("同件不得重复卖：S2/S3 互斥",
+                  (r["picked"], r["items_sold"], r["sell_price"]),
+                  (["S1", "S2"], 2, 75))
+            check("卖款不足余欠：缺口 25 按原规则核销",
+                  (r["recovered"], r["writeoff"], r["status"]),
+                  (75, 25, "shortfall"))
+
+        # 场景 A2：收款已封顶（以余欠为限）时，再取件数最少
+        app5a, path5a = fresh_app()
+        with app5a.app_context():
+            db5 = get_db()
+            for table in ("liquidation_quotes", "liquidation_repayments",
+                          "liquidation_collateral", "liquidations"):
+                db5.execute(f"DELETE FROM {table}")
+            db5.commit()
+            services.register_liquidation(db5, "L-6502", 50, "B-1,B-2,B-3")
+            r = services.liquidate(db5, "L-6502", [
+                {"quote_no": "T1", "items": "B-1", "price": 30},
+                {"quote_no": "T2", "items": "B-2", "price": 20},
+                {"quote_no": "T3", "items": "B-3", "price": 10},
+            ])
+            # 任选可覆盖余欠 50，但 T1+T2（2 件）优于 T1+T2+T3（3 件）
+            check("收款封顶后取件数最少（T1+T2）",
+                  (r["picked"], r["items_sold"], r["recovered"]),
+                  (["T1", "T2"], 2, 50))
+            check("未售抵押品 B-3 结清退回", r["status"], "settled")
+
+        # 场景 B：重叠报价组合，收款最多 + 件数最少
+        app5b, path5b = fresh_app()
+        with app5b.app_context():
+            db5 = get_db()
+            for table in ("liquidation_quotes", "liquidation_repayments",
+                          "liquidation_collateral", "liquidations"):
+                db5.execute(f"DELETE FROM {table}")
+            db5.commit()
+            services.register_liquidation(db5, "L-6001", 60, "C-1,C-2,C-3")
+            services.add_liquidation_repayment(db5, "L-6001", "P-1", 20)  # 余欠 40
+            quotes = [
+                {"quote_no": "Q1", "items": "C-1,C-2", "price": 25},
+                {"quote_no": "Q2", "items": "C-2,C-3", "price": 24},
+                {"quote_no": "Q3", "items": "C-3", "price": 10},
+                {"quote_no": "Q4", "items": "C-1", "price": 26},
+            ]
+            r = services.liquidate(db5, "L-6001", quotes)
+            # 重叠报价（Q1/Q2 共用 C-2，Q2/Q3 共用 C-3，Q1/Q4 共用 C-1）不能全选
+            check("收款最多：卖款 50 >= 余欠 40，收回本金上限 40",
+                  (r["sell_price"], r["recovered"]), (50, 40))
+            check("卖款超出余欠的部分退还借款人 10", r["refund"], 10)
+            check("同等收款下件数最少：2+1=3 件",
+                  r["items_sold"], 3)
+            check("中标为非冲突组合 Q2+Q4",
+                  sorted(r["picked"]), ["Q2", "Q4"])
+            check("成交结清无缺口", (r["status"], r["writeoff"]), ("settled", 0))
+            check("收回本金不重复计入 NAV：NAV 保持 150",
+                  services.get_state(db5)["nav"], 150)
+            # 重送只回首次结果，不重复入账
+            try:
+                services.liquidate(db5, "L-6001", quotes)
+            except services.ServiceError as exc:
+                check("重送已办清算被拒且提示只回首次结果",
+                      "已办结" in str(exc), True)
+            first = services.settlement_result(db5, "L-6001")
+            check("首次结果可回查（中标 Q2+Q4，卖款 50）",
+                  (sorted(first["picked"]), first["sell_price"]), (["Q2", "Q4"], 50))
+            quotes_count = db5.execute(
+                "SELECT COUNT(*) AS c FROM liquidation_quotes WHERE loan_no='L-6001'"
+            ).fetchone()["c"]
+            check("重送未新增报价留档", quotes_count, 4)
+
+        print("== 15. 有缺口：按原规则核销差额，留未售抵押品待追偿 ==")
+        app6, path6 = fresh_app()
+        with app6.app_context():
+            db6 = get_db()
+            for table in ("liquidation_quotes", "liquidation_repayments",
+                          "liquidation_collateral", "liquidations"):
+                db6.execute(f"DELETE FROM {table}")
+            db6.commit()
+            services.register_liquidation(db6, "L-7001", 100, "D-1,D-2,D-3")
+            services.add_liquidation_repayment(db6, "L-7001", "P-9", 10)  # 余欠 90
+            before = services.get_state(db6)
+            r = services.liquidate(db6, "L-7001",
+                                   [{"quote_no": "X1", "items": "D-1", "price": 30}])
+            check("缺口 = 余欠 90 - 收回 30 = 60",
+                  (r["recovered"], r["writeoff"]), (30, 60))
+            check("未售抵押品留待追偿，不退回",
+                  sorted(r["unsold"]), ["D-2", "D-3"])
+            after = services.get_state(db6)
+            # 缺口按原规则核销：NAV 只减少缺口 60，收回本金不二次入账
+            check("NAV = 150 - 60（缺口核销）", after["nav"], before["nav"] - 60)
+            loan = next(x for x in services.loan_rows(db6) if x["loan_no"] == "L-7001")
+            check("缺口核销进入案件分摊表（合计 60）",
+                  sum(a["loss"] for a in loan["allocations"]), 60)
+            liq = next(x for x in services.liquidation_rows(db6)
+                       if x["loan_no"] == "L-7001")
+            check("清算状态为有缺口", liq["status"], "shortfall")
+            # 已办结清算（缺口已按原规则核销）的贷款，常规回款追偿仍按原规则登记
+            ok_r, _ = services.add_recovery(db6, "L-7001", "R-1", 5)
+            check("已办结清算的缺口案件可按原回款规则追偿", ok_r, True)
+
+        print("== 16. 清算失败整体回滚，已入账还本照留 ==")
+        app7, path7 = fresh_app()
+        with app7.app_context():
+            db7 = get_db()
+            for table in ("liquidation_quotes", "liquidation_repayments",
+                          "liquidation_collateral", "liquidations"):
+                db7.execute(f"DELETE FROM {table}")
+            db7.commit()
+            services.register_liquidation(db7, "L-8001", 50, "E-1,E-2")
+            services.add_liquidation_repayment(db7, "L-8001", "P-1", 5)
+            nav_before = services.get_state(db7)["nav"]
+            ledger_before = db7.execute(
+                "SELECT COUNT(*) AS c FROM ledger").fetchone()["c"]
+            expect_error("报价含清单外抵押品：清算失败",
+                         lambda: services.liquidate(
+                             db7, "L-8001",
+                             [{"quote_no": "Z", "items": "E-9", "price": 10}]),
+                         "不在本案抵押品清单")
+            check("失败后 NAV 不变", services.get_state(db7)["nav"], nav_before)
+            check("失败后无报价留档",
+                  db7.execute("SELECT COUNT(*) AS c FROM liquidation_quotes"
+                              ).fetchone()["c"], 0)
+            liq = next(x for x in services.liquidation_rows(db7)
+                       if x["loan_no"] == "L-8001")
+            check("失败后仍待清算，还本流水照留",
+                  (liq["status"], liq["repaid"], len(liq["repayments"])),
+                  ("pending", 5, 1))
+            check("失败不额外写账面流水（拒单由路由层记）",
+                  db7.execute("SELECT COUNT(*) AS c FROM ledger").fetchone()["c"],
+                  ledger_before)
+            expect_error("未登记的清算不能直接办理",
+                         lambda: services.liquidate(db7, "L-9999", []),
+                         "未登记清算")
+            expect_error("报价超过 12 份被拒",
+                         lambda: services.liquidate(
+                             db7, "L-8001",
+                             [{"quote_no": f"Q{i}", "items": "E-1", "price": 1}
+                              for i in range(13)]),
+                         "至多 12 份")
+
+        print("== 17. HTTP 清算页：页面展示、重送幂等与重启照查 ==")
+        client4 = app5b.test_client()
+        page = client4.get("/")
+        check("页面含清算区块", "抵押品离线清算".encode() in page.data, True)
+        resp = client4.post(
+            "/liquidations/execute",
+            data={"loan_no": "L-6001", "quote_no_1": "R1", "items_1": "C-1",
+                  "price_1": "99"},
+            follow_redirects=True,
+        )
+        check("HTTP 重送已办清算回首次结果",
+              "只回首次结果".encode() in resp.data, True)
+        check("重送回显首次中标", b"Q2" in resp.data and b"Q4" in resp.data, True)
+        resp = client4.post(
+            "/liquidations/register",
+            data={"loan_no": "L-6001", "principal": "5", "collateral": "C-9"},
+            follow_redirects=True,
+        )
+        check("HTTP 重复登记被拒并留账",
+              "已拒单并留账".encode() in resp.data, True)
+
+        # 重启模拟：同一路径重新 create_app 后再查，数据仍在
+        app5c = create_app(database=path5b)
+        with app5c.app_context():
+            db5c = get_db()
+            liq = next(x for x in services.liquidation_rows(db5c)
+                       if x["loan_no"] == "L-6001")
+            check("重启后清算结果照查",
+                  (liq["status"], liq["sale_total"], liq["recovered_principal"],
+                   liq["refund_amount"]),
+                  ("settled", 50, 40, 10))
+            check("重启后中标报价照查",
+                  sorted(q["quote_no"] for q in liq["quotes"] if q["won"]),
+                  ["Q2", "Q4"])
+            page5c = app5c.test_client().get("/")
+            check("重启后网页仍展示中标报价",
+                  b"Q2" in page5c.data and b"Q4" in page5c.data, True)
+
         print("== 11. HTTP 冒烟（PRG + 页面数据） ==")
         client = app.test_client()
         resp = client.get("/")
@@ -272,7 +545,7 @@ def main() -> int:
         check("重置后回到样例 NAV=150",
               services.get_state(get_db())["nav"], 150)
 
-    for p in (db_path,):
+    for p in (db_path, path2, path3, path4, path5, path5b, path6, path7):
         try:
             os.unlink(p)
         except OSError:

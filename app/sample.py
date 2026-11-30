@@ -20,3 +20,5 @@ def seed_sample(db: sqlite3.Connection) -> None:
     services.writeoff(db, "L-1002", 50)
     # L-1001 首笔回款 20：可领 floor(20/3)=6/户，尾差 2 留案
     services.add_recovery(db, "L-1001", "R-001", 20)
+    # L-3001 登记离线抵押品清算：未偿本金 60 已计入 NAV（登记不动账面），3 件抵押品待选价
+    services.register_liquidation(db, "L-3001", 60, ["C-1", "C-2", "C-3"])

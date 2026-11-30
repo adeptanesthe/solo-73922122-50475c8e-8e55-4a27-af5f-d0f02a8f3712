@@ -66,11 +66,56 @@ CREATE TABLE IF NOT EXISTS claims (
 
 CREATE TABLE IF NOT EXISTS ledger (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    kind TEXT NOT NULL,                  -- subscribe/redeem/writeoff/recovery/claim/reject
+    kind TEXT NOT NULL,                  -- subscribe/redeem/writeoff/recovery/claim/liquidation*/reject
     ref TEXT NOT NULL,                   -- 业务引用（贷款号/流水号/户号）
     amount INTEGER,
     detail TEXT NOT NULL,
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- 抵押品清算：贷款登记（未核销、本金已计入 NAV）与抵押品清单
+CREATE TABLE IF NOT EXISTS liquidations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    loan_no TEXT NOT NULL UNIQUE,        -- 尚未核销的贷款号，每笔仅登记一次
+    principal INTEGER NOT NULL,          -- 已计入池净资产的未偿本金（正整数，登记不动 NAV）
+    status TEXT NOT NULL DEFAULT 'pending',  -- pending / settled / shortfall
+    sale_total INTEGER NOT NULL DEFAULT 0,   -- 中标整包卖款合计
+    recovered_principal INTEGER NOT NULL DEFAULT 0,  -- 卖款中计入收回本金的金额（=min(卖款,余欠)）
+    refund_amount INTEGER NOT NULL DEFAULT 0,        -- 多收卖款退还借款人
+    writeoff_amount INTEGER NOT NULL DEFAULT 0,      -- 缺口按原规则核销的差额
+    items_sold INTEGER NOT NULL DEFAULT 0,           -- 成交卖出的抵押品件数
+    unsold_json TEXT NOT NULL DEFAULT '[]',          -- 未售抵押品编号 JSON（结清退回 / 缺口留待追偿）
+    executed_at TEXT,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS liquidation_collateral (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    loan_no TEXT NOT NULL REFERENCES liquidations(loan_no),
+    collateral_no TEXT NOT NULL,
+    UNIQUE (loan_no, collateral_no)
+);
+
+-- 选价期还本流水：同号同额幂等，异额/超额退回；入账不动 NAV（本金原已在 NAV 内）
+CREATE TABLE IF NOT EXISTS liquidation_repayments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    loan_no TEXT NOT NULL REFERENCES liquidations(loan_no),
+    serial_no TEXT NOT NULL,
+    amount INTEGER NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE (loan_no, serial_no)
+);
+
+-- 每次清算提交的报价（成功的清算全部留档；won 标记中标）
+CREATE TABLE IF NOT EXISTS liquidation_quotes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    loan_no TEXT NOT NULL REFERENCES liquidations(loan_no),
+    quote_no TEXT NOT NULL,
+    items_json TEXT NOT NULL,            -- 所含抵押品编号 JSON 数组
+    price INTEGER NOT NULL,              -- 整包价格（正整数）
+    won INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE (loan_no, quote_no)
 );
 """
 
